@@ -15,6 +15,7 @@ OUT_DIR = "docs"
 NAME_PREFIX = "Moj_shecan"
 TOP_N = int(os.getenv("TOP_N", "120"))
 IRAN_EXTRA = int(os.getenv("IRAN_EXTRA", "30"))
+GEO_MAX = int(os.getenv("GEO_MAX", "5000"))
 MAX_CANDIDATES = int(os.getenv("MAX_CANDIDATES", "1500"))
 IRAN_SHARE = 0.7
 WORKERS = int(os.getenv("WORKERS", "30"))
@@ -414,13 +415,17 @@ def main():
 
     random.shuffle(iran)
     random.shuffle(other)
-    n_iran = int(MAX_CANDIDATES * IRAN_SHARE)
-    cands = iran[:n_iran] + other[:MAX_CANDIDATES - min(len(iran), n_iran)]
 
     # servers physically hosted in Iran (usually unreachable from the runner)
-    geo = countries(sorted({c[2] for c in cands}))
-    ir_hosted = [c for c in cands if geo.get(c[2]) == "IR"]
-    print(f"hosted in Iran: {len(ir_hosted)}")
+    pool = iran + other
+    random.shuffle(pool)
+    pool = pool[:GEO_MAX]
+    geo = countries(sorted({c[2] for c in pool}))
+    ir_hosted = [c for c in pool if geo.get(c[2]) == "IR"]
+    print(f"geo-checked: {len(pool)}, hosted in Iran: {len(ir_hosted)}")
+
+    n_iran = int(MAX_CANDIDATES * IRAN_SHARE)
+    cands = iran[:n_iran] + other[:MAX_CANDIDATES - min(len(iran), n_iran)]
 
     with ThreadPoolExecutor(100) as ex:
         alive = list(ex.map(lambda c: tcp_alive(c[2], c[3]), cands))
