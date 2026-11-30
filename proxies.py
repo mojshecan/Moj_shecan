@@ -16,6 +16,7 @@ ONLY_COUNTRY = os.getenv("ONLY_COUNTRY", "IR").strip().upper()
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 CHAT_ID = os.getenv("CHAT_ID", "")
 GH_TOKEN = os.getenv("GH_TOKEN", "")
+CHANNEL_TAG = "@Moj_shecan"
 
 MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
           "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
@@ -183,18 +184,29 @@ def save_counter(key, nxt):
         json.dump({"month": key, "next": nxt}, f)
 
 
-def post(picks, start, now):
+def build_message(picks, start, now):
     mon = MONTHS[now.month - 1]
     lines = ["🔄 <b>پروکسی‌های تلگرام</b>",
-             f"🕒 {now.strftime('%Y-%m-%d %H:%M')} UTC", ""]
+             f"🕒 {now.strftime('%Y-%m-%d %H:%M')} UTC",
+             ""]
     for i, (url, _cc) in enumerate(picks):
-        lines.append(f'<a href="{html.escape(url)}">Moj_shecan.proxy_{mon}{start + i}</a>')
-        lines += ["", "⚠️ اگر یکی وصل نشد، بعدی را امتحان کنید.", "", "📢 @Moj_shecan"]
-    res = tg("sendMessage", chat_id=CHAT_ID, text="\n".join(lines),
+        name = f"Moj_shecan.proxy_{mon}{start + i}"
+        lines.append(f'<a href="{html.escape(url)}">{name}</a>')
+    lines.append("")
+    lines.append("⚠️ اگر یکی وصل نشد، بعدی را امتحان کنید.")
+    lines.append("")
+    lines.append(f"📢 {CHANNEL_TAG}")
+    return "\n".join(lines)
+
+
+def post(picks, start, now):
+    text = build_message(picks, start, now)
+    res = tg("sendMessage", chat_id=CHAT_ID, text=text,
              parse_mode="HTML", disable_web_page_preview="true")
     if not res.get("ok"):
         print("post failed")
         return False
+    mon = MONTHS[now.month - 1]
     print(f"posted {mon}{start}..{mon}{start + len(picks) - 1}")
     return True
 
