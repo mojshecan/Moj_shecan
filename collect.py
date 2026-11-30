@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Collect public proxy configs (Iranian repos first), test with xray,
-publish a base64 subscription to docs/sub.txt.
+publish a base64 subscription to docs/sub.txt (tested only).
+Iran-hosted configs that were not tested successfully go to docs/sub_ir.txt.
 Supports vless / vmess / trojan (TLS or Reality) and shadowsocks (no plugin).
-Configs hosted in Iran that cannot be tested from outside are added untested.
 Names: "Moj_shecan <flag><number>" per exit country."""
 import base64, json, os, random, re, socket, subprocess, tempfile
 import threading, time
@@ -14,7 +14,7 @@ from urllib.parse import urlparse, parse_qs, unquote, quote
 OUT_DIR = "docs"
 NAME_PREFIX = "Moj_shecan"
 TOP_N = int(os.getenv("TOP_N", "120"))
-IRAN_EXTRA = int(os.getenv("IRAN_EXTRA", "30"))
+IRAN_EXTRA = int(os.getenv("IRAN_EXTRA", "60"))
 GEO_MAX = int(os.getenv("GEO_MAX", "5000"))
 MAX_CANDIDATES = int(os.getenv("MAX_CANDIDATES", "1500"))
 IRAN_SHARE = 0.7
@@ -390,6 +390,11 @@ def rename(link, name):
     return link.split("#", 1)[0] + "#" + quote(name)
 
 
+def write_sub(path, lines):
+    with open(path, "w") as f:
+        f.write(base64.b64encode("\n".join(lines).encode()).decode())
+
+
 def main():
     manual = [l.strip() for l in open("sources.txt")
               if l.strip() and not l.startswith("#")]
@@ -427,6 +432,10 @@ def main():
     n_iran = int(MAX_CANDIDATES * IRAN_SHARE)
     cands = iran[:n_iran] + other[:MAX_CANDIDATES - min(len(iran), n_iran)]
 
+    # make sure every Iran-hosted config gets a real test attempt too
+    in_cands = {c[0] for c in cands}
+    cands += [c for c in ir_hosted if c[0] not in in_cands]
+
     with ThreadPoolExecutor(100) as ex:
         alive = list(ex.map(lambda c: tcp_alive(c[2], c[3]), cands))
     cands = [c for c, a in zip(cands, alive) if a]
@@ -446,14 +455,18 @@ def main():
         if len(final) >= TOP_N:
             break
 
-    # add Iran-hosted configs that were not already included (untested)
+    os.makedirs(OUT_DIR, exist_ok=True)
+
+    # Iran-hosted configs that did not pass the test: separate, untested list
     have = {l for l, _ in final}
     random.shuffle(ir_hosted)
-    extra = [(c[0], "IR") for c in ir_hosted if c[0] not in have][:IRAN_EXTRA]
-    final += extra
-    print(f"iran-hosted added untested: {len(extra)}")
+    extra = [c[0] for c in ir_hosted if c[0] not in have][:IRAN_EXTRA]
+    if extra:
+        ir_lines = [rename(l, f"{NAME_PREFIX}_IR {flag('IR')}{i + 1}")
+                    for i, l in enumerate(extra)]
+        write_sub(f"{OUT_DIR}/sub_ir.txt", ir_lines)
+    print(f"iran-hosted untested list: {len(extra)}")
 
-    os.makedirs(OUT_DIR, exist_ok=True)
     if not final:
         print("nothing passed; keeping previous sub.txt")
         return
@@ -464,12 +477,13 @@ def main():
         counters[cc] = counters.get(cc, 0) + 1
         lines.append(rename(link, f"{NAME_PREFIX} {flag(cc)}{counters[cc]}"))
 
-    with open(f"{OUT_DIR}/sub.txt", "w") as f:
-        f.write(base64.b64encode("\n".join(lines).encode()).decode())
+    write_sub(f"{OUT_DIR}/sub.txt", lines)
+    ir_tested = counters.get("IR", 0)
     with open(f"{OUT_DIR}/stats.json", "w") as f:
         json.dump({"updated_utc": time.strftime("%Y-%m-%d %H:%M"),
-                   "count": len(final), "iran_untested": len(extra)}, f)
-    print(f"published {len(final)} configs")
+                   "count": len(final), "iran_tested": ir_tested,
+                   "iran_untested_list": len(extra)}, f)
+    print(f"published {len(final)} configs (iran tested: {ir_tested})")
 
 
 if __name__ == "__main__":
