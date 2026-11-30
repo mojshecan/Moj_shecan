@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Collect public Telegram MTProto proxies, keep only ONLY_COUNTRY (default IR),
-save docs/proxies.json and post TOP_N of them to a Telegram channel."""
+save docs/proxies.json and post TOP_N of them to a Telegram channel.
+Posts are never deleted. Names: Moj_shecan.proxy_<Mon><n>, n restarts each month."""
 import html, json, os, random, re, socket, time
 import urllib.error, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -8,13 +9,16 @@ from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs, quote, urlparse
 
 OUT_DIR = "docs"
-STATE = f"{OUT_DIR}/last_msg.txt"
+COUNTER = f"{OUT_DIR}/proxy_counter.json"
 TOP_N = int(os.getenv("TOP_N", "10"))
 MAX_CANDIDATES = 2000
 ONLY_COUNTRY = os.getenv("ONLY_COUNTRY", "IR").strip().upper()
 BOT_TOKEN = os.getenv("BOT_TOKEN", "")
 CHAT_ID = os.getenv("CHAT_ID", "")
 GH_TOKEN = os.getenv("GH_TOKEN", "")
+
+MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
+          "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
 SEARCH_QUERIES = [
     "پروکسی تلگرام", "mtproto proxy", "telegram proxy",
@@ -115,12 +119,6 @@ def probe(c):
     return c, best
 
 
-def flag(cc):
-    if not cc or len(cc) != 2 or not cc.isalpha():
-        return "🌐"
-    return "".join(chr(0x1F1E6 + ord(c) - 65) for c in cc.upper())
-
-
 def resolve(h):
     try:
         return h, socket.gethostbyname(h)
@@ -166,28 +164,39 @@ def tg(method, **params):
         return {"ok": False}
 
 
-def post(picks):
-    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")
-    lines = ["🔄 <b>پروکسی‌های تلگرام</b>", f"🕒 {now} UTC", ""]
-    for i, (url, cc) in enumerate(picks, 1):
-        lines.append(f'{i}. <a href="{html.escape(url)}">{flag(cc)} اتصال به پروکسی {i}</a>')
+def load_counter(now):
+    """Return (month_key, next_number). Restarts at 1 when the month changes."""
+    key = now.strftime("%Y-%m")
+    try:
+        with open(COUNTER) as f:
+            d = json.load(f)
+        if d.get("month") == key:
+            return key, int(d.get("next", 1))
+    except Exception:
+        pass
+    return key, 1
+
+
+def save_counter(key, nxt):
+    os.makedirs(OUT_DIR, exist_ok=True)
+    with open(COUNTER, "w") as f:
+        json.dump({"month": key, "next": nxt}, f)
+
+
+def post(picks, start, now):
+    mon = MONTHS[now.month - 1]
+    lines = ["🔄 <b>پروکسی‌های تلگرام</b>",
+             f"🕒 {now.strftime('%Y-%m-%d %H:%M')} UTC", ""]
+    for i, (url, _cc) in enumerate(picks):
+        lines.append(f'<a href="{html.escape(url)}">Moj_shecan.proxy_{mon}{start + i}</a>')
     lines += ["", "⚠️ اگر یکی وصل نشد، بعدی را امتحان کنید."]
     res = tg("sendMessage", chat_id=CHAT_ID, text="\n".join(lines),
              parse_mode="HTML", disable_web_page_preview="true")
     if not res.get("ok"):
         print("post failed")
-        return
-    new_id = res["result"]["message_id"]
-    try:
-        old = open(STATE).read().strip()
-        if old:
-            tg("deleteMessage", chat_id=CHAT_ID, message_id=old)
-    except FileNotFoundError:
-        pass
-    os.makedirs(OUT_DIR, exist_ok=True)
-    with open(STATE, "w") as f:
-        f.write(str(new_id))
-    print(f"posted message {new_id}")
+        return False
+    print(f"posted {mon}{start}..{mon}{start + len(picks) - 1}")
+    return True
 
 
 def prio(secret):
@@ -219,7 +228,7 @@ def main():
     print(f"after country filter ({ONLY_COUNTRY or 'all'}): {len(cands)}")
 
     # Testing is OFF by default (domestic-only proxies fail from outside Iran).
-    # Set TEST_PROXIES=1 in the workflow to turn it back on.
+    # Set TEST_PROXIES=1 in the workflow to turn it on.
     tested = os.getenv("TEST_PROXIES", "0") == "1"
     alive = set()
     if tested:
@@ -263,7 +272,10 @@ def main():
                   f, ensure_ascii=False, indent=1)
 
     if BOT_TOKEN and CHAT_ID:
-        post(picks)
+        now = datetime.now(timezone.utc)
+        key, start = load_counter(now)
+        if post(picks, start, now):
+            save_counter(key, start + len(picks))
     else:
         print("BOT_TOKEN/CHAT_ID not set; skipping post")
 
