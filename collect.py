@@ -2,6 +2,7 @@
 """Collect public proxy configs (Iranian repos first), test with xray,
 publish a base64 subscription to docs/sub.txt.
 Supports vless / vmess / trojan (TLS or Reality) and shadowsocks (no plugin).
+Configs hosted in Iran that cannot be tested from outside are added untested.
 Names: "Moj_shecan <flag><number>" per exit country."""
 import base64, json, os, random, re, socket, subprocess, tempfile
 import threading, time
@@ -13,6 +14,7 @@ from urllib.parse import urlparse, parse_qs, unquote, quote
 OUT_DIR = "docs"
 NAME_PREFIX = "Moj_shecan"
 TOP_N = int(os.getenv("TOP_N", "120"))
+IRAN_EXTRA = int(os.getenv("IRAN_EXTRA", "30"))
 MAX_CANDIDATES = int(os.getenv("MAX_CANDIDATES", "1500"))
 IRAN_SHARE = 0.7
 WORKERS = int(os.getenv("WORKERS", "30"))
@@ -307,6 +309,37 @@ def get_country(port):
     return ""
 
 
+def resolve(h):
+    try:
+        return h, socket.gethostbyname(h)
+    except Exception:
+        return h, None
+
+
+def countries(hosts):
+    """Country code of each server address (where the server is hosted)."""
+    with ThreadPoolExecutor(50) as ex:
+        ips = {h: ip for h, ip in ex.map(resolve, hosts) if ip}
+    uniq = list(set(ips.values()))
+    m = {}
+    for i in range(0, len(uniq), 100):
+        chunk = uniq[i:i + 100]
+        try:
+            body = json.dumps([{"query": ip, "fields": "countryCode,query"}
+                               for ip in chunk]).encode()
+            req = urllib.request.Request(
+                "http://ip-api.com/batch", data=body,
+                headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                for x in json.loads(r.read()):
+                    m[x["query"]] = x.get("countryCode", "")
+        except Exception as e:
+            print(f"[geo skip] {e}")
+        if i + 100 < len(uniq):
+            time.sleep(4.5)  # free API limit for batch requests
+    return {h: m.get(ip, "") for h, ip in ips.items()}
+
+
 def test(item):
     link, outbound, host = item
     port = next_port()
@@ -384,6 +417,11 @@ def main():
     n_iran = int(MAX_CANDIDATES * IRAN_SHARE)
     cands = iran[:n_iran] + other[:MAX_CANDIDATES - min(len(iran), n_iran)]
 
+    # servers physically hosted in Iran (usually unreachable from the runner)
+    geo = countries(sorted({c[2] for c in cands}))
+    ir_hosted = [c for c in cands if geo.get(c[2]) == "IR"]
+    print(f"hosted in Iran: {len(ir_hosted)}")
+
     with ThreadPoolExecutor(100) as ex:
         alive = list(ex.map(lambda c: tcp_alive(c[2], c[3]), cands))
     cands = [c for c, a in zip(cands, alive) if a]
@@ -403,6 +441,13 @@ def main():
         if len(final) >= TOP_N:
             break
 
+    # add Iran-hosted configs that were not already included (untested)
+    have = {l for l, _ in final}
+    random.shuffle(ir_hosted)
+    extra = [(c[0], "IR") for c in ir_hosted if c[0] not in have][:IRAN_EXTRA]
+    final += extra
+    print(f"iran-hosted added untested: {len(extra)}")
+
     os.makedirs(OUT_DIR, exist_ok=True)
     if not final:
         print("nothing passed; keeping previous sub.txt")
@@ -418,7 +463,7 @@ def main():
         f.write(base64.b64encode("\n".join(lines).encode()).decode())
     with open(f"{OUT_DIR}/stats.json", "w") as f:
         json.dump({"updated_utc": time.strftime("%Y-%m-%d %H:%M"),
-                   "count": len(final)}, f)
+                   "count": len(final), "iran_untested": len(extra)}, f)
     print(f"published {len(final)} configs")
 
 
