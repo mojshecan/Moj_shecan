@@ -189,7 +189,7 @@ def post(picks, start, now):
              f"🕒 {now.strftime('%Y-%m-%d %H:%M')} UTC", ""]
     for i, (url, _cc) in enumerate(picks):
         lines.append(f'<a href="{html.escape(url)}">Moj_shecan.proxy_{mon}{start + i}</a>')
-    lines += ["", "⚠️ اگر یکی وصل نشد، بعدی را امتحان کنید."]
+        lines += ["", "⚠️ اگر یکی وصل نشد، بعدی را امتحان کنید.", "", "📢 @Moj_shecan"]
     res = tg("sendMessage", chat_id=CHAT_ID, text="\n".join(lines),
              parse_mode="HTML", disable_web_page_preview="true")
     if not res.get("ok"):
