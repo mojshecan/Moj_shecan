@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Collect public proxy configs (Iranian repos first), test with xray,
-check TCP reachability from Iranian nodes (check-host.net) and drop configs
-that are closed from Iran, then publish docs/sub.txt (tested only).
+check TCP reachability from Iranian nodes (check-host.net).
+IRAN_CHECK_MODE=split (default): sub.txt keeps all tested configs and
+sub_iranok.txt lists those open from Iranian nodes.
+IRAN_CHECK_MODE=remove: configs closed from Iran are dropped from sub.txt.
 Iran-hosted configs that were not tested successfully go to docs/sub_ir.txt.
 Supports vless / vmess / trojan (TLS or Reality) and shadowsocks (no plugin).
 Names: "Moj_shecan <flag><number>" per exit country."""
@@ -510,9 +512,10 @@ def tcp_from_iran(host, port, nodes, deadline):
 
 
 def iran_filter(items):
-    """items: list of (link, cc). Returns (kept, removed_links)."""
+    """items: list of (link, cc).
+    Returns (kept, removed_links, verdict_by_link)."""
     if os.getenv("IRAN_CHECK", "1") != "1" or not items:
-        return items, set()
+        return items, set(), {}
     nodes = iran_nodes()
     print(f"iran check nodes: {nodes}")
     deadline = time.time() + CHECK_BUDGET_MIN * 60
@@ -533,10 +536,11 @@ def iran_filter(items):
     print(f"iran check details: {CH_STATS}")
     if usable < max(5, int(len(items) * 0.25)):
         print("iran check unreliable; filter skipped")
-        return items, set()
+        return items, set(), {}
+    verdict = {it[0]: v for it, v in zip(items, verdicts)}
     kept = [it for it, v in zip(items, verdicts) if v is not False]
     removed = {it[0] for it, v in zip(items, verdicts) if v is False}
-    return kept, removed
+    return kept, removed, verdict
 
 
 def rename(link, name):
@@ -550,6 +554,15 @@ def rename(link, name):
 def write_sub(path, lines):
     with open(path, "w") as f:
         f.write(base64.b64encode("\n".join(lines).encode()).decode())
+
+
+def numbered(items, prefix):
+    """items: list of (link, cc). Group by country and number each group."""
+    counters, lines = {}, []
+    for link, cc in sorted(items, key=lambda x: x[1]):
+        counters[cc] = counters.get(cc, 0) + 1
+        lines.append(rename(link, f"{prefix} {flag(cc)}{counters[cc]}"))
+    return lines, counters
 
 
 def main():
@@ -612,9 +625,15 @@ def main():
         if len(pool_final) >= CHECK_POOL:
             break
 
-    # drop configs that are explicitly closed from Iranian nodes
-    kept, removed = iran_filter(pool_final)
-    final = kept[:TOP_N]
+    # TCP check from Iranian nodes
+    mode = os.getenv("IRAN_CHECK_MODE", "split")
+    kept, removed, verdict = iran_filter(pool_final)
+    if mode == "remove":
+        final = kept[:TOP_N]
+    else:
+        final = pool_final[:TOP_N]
+        removed = set()
+    iran_ok = [it for it in pool_final if verdict.get(it[0]) is True]
 
     os.makedirs(OUT_DIR, exist_ok=True)
 
@@ -633,20 +652,22 @@ def main():
         print("nothing passed; keeping previous sub.txt")
         return
 
-    final.sort(key=lambda x: x[1])
-    counters, lines = {}, []
-    for link, cc in final:
-        counters[cc] = counters.get(cc, 0) + 1
-        lines.append(rename(link, f"{NAME_PREFIX} {flag(cc)}{counters[cc]}"))
-
+    lines, counters = numbered(final, NAME_PREFIX)
     write_sub(f"{OUT_DIR}/sub.txt", lines)
+
+    if iran_ok:
+        ok_lines, _ = numbered(iran_ok, f"{NAME_PREFIX}_OK")
+        write_sub(f"{OUT_DIR}/sub_iranok.txt", ok_lines)
+
     with open(f"{OUT_DIR}/stats.json", "w") as f:
         json.dump({"updated_utc": time.strftime("%Y-%m-%d %H:%M"),
-                   "count": len(final),
+                   "count": len(final), "mode": mode,
                    "iran_tested": counters.get("IR", 0),
+                   "iran_open_from_check": len(iran_ok),
                    "iran_check_removed": len(removed),
                    "iran_untested_list": len(extra)}, f)
-    print(f"published {len(final)} configs (removed by iran check: {len(removed)})")
+    print(f"published {len(final)} configs "
+          f"(mode={mode}, iran-open={len(iran_ok)}, removed={len(removed)})")
 
 
 if __name__ == "__main__":
