@@ -7,7 +7,7 @@ Supports vless / vmess / trojan (TLS or Reality) and shadowsocks (no plugin).
 Names: "Moj_shecan <flag><number>" per exit country."""
 import base64, json, os, random, re, socket, subprocess, tempfile
 import threading, time
-import urllib.request
+import urllib.error, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse, parse_qs, unquote, quote
@@ -15,7 +15,8 @@ from urllib.parse import urlparse, parse_qs, unquote, quote
 OUT_DIR = "docs"
 NAME_PREFIX = "Moj_shecan"
 TOP_N = int(os.getenv("TOP_N", "120"))
-CHECK_POOL = int(os.getenv("CHECK_POOL", "200"))
+CHECK_POOL = int(os.getenv("CHECK_POOL", "150"))
+CHECK_BUDGET_MIN = int(os.getenv("CHECK_BUDGET_MIN", "15"))
 IRAN_EXTRA = int(os.getenv("IRAN_EXTRA", "60"))
 GEO_MAX = int(os.getenv("GEO_MAX", "5000"))
 MAX_CANDIDATES = int(os.getenv("MAX_CANDIDATES", "1500"))
@@ -389,10 +390,38 @@ def test(item):
 
 # ---------- TCP check from Iranian nodes (check-host.net) ----------
 
-def ch_get(path):
-    req = urllib.request.Request(CH + path, headers=CH_HEADERS)
-    with urllib.request.urlopen(req, timeout=20) as r:
-        return json.loads(r.read().decode())
+CH_STATS = {}
+_stats_lock = threading.Lock()
+_samples = [0]
+
+
+def bump(key):
+    with _stats_lock:
+        CH_STATS[key] = CH_STATS.get(key, 0) + 1
+
+
+def ch_get(path, tries=3):
+    last = None
+    for i in range(tries):
+        try:
+            req = urllib.request.Request(CH + path, headers=CH_HEADERS)
+            with urllib.request.urlopen(req, timeout=20) as r:
+                return json.loads(r.read().decode())
+        except urllib.error.HTTPError as e:
+            last = e
+            bump(f"http_{e.code}")
+            if e.code in (429, 502, 503, 504) and i < tries - 1:
+                time.sleep(6 * (i + 1))
+                continue
+            raise
+        except Exception as e:
+            last = e
+            bump(type(e).__name__)
+            if i < tries - 1:
+                time.sleep(3)
+                continue
+            raise
+    raise last
 
 
 def iran_nodes():
@@ -417,40 +446,66 @@ def iran_nodes():
     return names[:3]
 
 
-def tcp_from_iran(host, port, nodes):
+def judge(res):
+    """Count (open, blocked, pending) nodes in a check-result response."""
+    ok = bad = pend = 0
+    if not isinstance(res, dict):
+        return 0, 0, 1
+    for v in res.values():
+        if v is None:
+            pend += 1
+            continue
+        first = v[0] if isinstance(v, list) and v else None
+        if isinstance(first, dict) and "error" in first:
+            bad += 1
+        elif isinstance(first, dict) and "time" in first:
+            ok += 1
+        else:
+            bump("odd_format")
+            if _samples[0] < 3:
+                _samples[0] += 1
+                print(f"[check-host sample] {str(v)[:200]}")
+    return ok, bad, pend
+
+
+def tcp_from_iran(host, port, nodes, deadline):
     """True: open from at least one Iranian node.
-    False: explicitly failed from every answering Iranian node.
-    None: unknown (no answer, API error, IPv6)."""
+    False: failed from at least two Iranian nodes and none succeeded.
+    None: unknown (no answer, API error, IPv6, out of time budget)."""
     if ":" in host:
+        bump("skip_ipv6")
+        return None
+    if time.time() > deadline:
+        bump("skip_budget")
         return None
     try:
         q = "&".join(["host=" + quote(f"{host}:{port}", safe="")]
                      + ["node=" + n for n in nodes])
         start = ch_get("/check-tcp?" + q)
-        rid = start.get("request_id")
+        rid = start.get("request_id") if isinstance(start, dict) else None
         if not rid:
+            bump("no_request_id")
             return None
-        time.sleep(3)
+        time.sleep(4)
         res = {}
-        for _ in range(6):
+        for _ in range(7):
             res = ch_get("/check-result/" + rid)
-            if res and all(v is not None for v in res.values()):
+            ok, bad, pend = judge(res)
+            if ok or pend == 0:
                 break
-            time.sleep(2)
-        ok = bad = 0
-        for v in res.values():
-            first = v[0] if isinstance(v, list) and v else None
-            if isinstance(first, dict):
-                if "error" in first:
-                    bad += 1
-                elif "time" in first:
-                    ok += 1
+            time.sleep(3)
+        ok, bad, pend = judge(res)
         if ok:
+            bump("open")
             return True
-        if bad:
+        need = 2 if len(nodes) >= 2 else 1
+        if bad >= need:
+            bump("blocked")
             return False
+        bump("unknown_pending" if pend else "unknown_few_answers")
         return None
     except Exception:
+        bump("exception")
         return None
 
 
@@ -460,21 +515,23 @@ def iran_filter(items):
         return items, set()
     nodes = iran_nodes()
     print(f"iran check nodes: {nodes}")
+    deadline = time.time() + CHECK_BUDGET_MIN * 60
 
     def one(it):
         r = parse(it[0])
         if not r:
             return None
-        time.sleep(random.uniform(0, 1.0))
-        return tcp_from_iran(r[2], r[3], nodes)
+        time.sleep(random.uniform(0.5, 1.5))
+        return tcp_from_iran(r[2], r[3], nodes, deadline)
 
-    with ThreadPoolExecutor(4) as ex:
+    with ThreadPoolExecutor(2) as ex:
         verdicts = list(ex.map(one, items))
     usable = sum(1 for v in verdicts if v is not None)
     n_open = sum(1 for v in verdicts if v is True)
     n_bad = sum(1 for v in verdicts if v is False)
     print(f"iran check: usable={usable}/{len(items)} open={n_open} blocked={n_bad}")
-    if usable < max(5, int(len(items) * 0.3)):
+    print(f"iran check details: {CH_STATS}")
+    if usable < max(5, int(len(items) * 0.25)):
         print("iran check unreliable; filter skipped")
         return items, set()
     kept = [it for it, v in zip(items, verdicts) if v is not False]
