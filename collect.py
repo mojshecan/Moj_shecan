@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Collect public proxy configs (Iranian repos first), test with xray,
-publish a base64 subscription to docs/sub.txt (tested only).
+check TCP reachability from Iranian nodes (check-host.net) and drop configs
+that are closed from Iran, then publish docs/sub.txt (tested only).
 Iran-hosted configs that were not tested successfully go to docs/sub_ir.txt.
 Supports vless / vmess / trojan (TLS or Reality) and shadowsocks (no plugin).
 Names: "Moj_shecan <flag><number>" per exit country."""
@@ -14,6 +15,7 @@ from urllib.parse import urlparse, parse_qs, unquote, quote
 OUT_DIR = "docs"
 NAME_PREFIX = "Moj_shecan"
 TOP_N = int(os.getenv("TOP_N", "120"))
+CHECK_POOL = int(os.getenv("CHECK_POOL", "200"))
 IRAN_EXTRA = int(os.getenv("IRAN_EXTRA", "60"))
 GEO_MAX = int(os.getenv("GEO_MAX", "5000"))
 MAX_CANDIDATES = int(os.getenv("MAX_CANDIDATES", "1500"))
@@ -45,6 +47,9 @@ SS_METHODS = {
     "chacha20-poly1305", "2022-blake3-aes-128-gcm",
     "2022-blake3-aes-256-gcm", "2022-blake3-chacha20-poly1305",
 }
+
+CH = "https://check-host.net"
+CH_HEADERS = {"Accept": "application/json", "User-Agent": "Mozilla/5.0"}
 
 _lock = threading.Lock()
 _port = [20000]
@@ -382,6 +387,101 @@ def test(item):
             pass
 
 
+# ---------- TCP check from Iranian nodes (check-host.net) ----------
+
+def ch_get(path):
+    req = urllib.request.Request(CH + path, headers=CH_HEADERS)
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.loads(r.read().decode())
+
+
+def iran_nodes():
+    """Up to 3 Iranian check-host nodes, one per network when possible."""
+    names, seen_asn = [], set()
+    try:
+        data = ch_get("/nodes/hosts")
+        nodes = data.get("nodes", data)
+        for name, info in nodes.items():
+            if not re.match(r"^ir\d+\.", name):
+                continue
+            asn = info.get("asn") if isinstance(info, dict) else None
+            if asn and asn in seen_asn:
+                continue
+            if asn:
+                seen_asn.add(asn)
+            names.append(name)
+    except Exception as e:
+        print(f"[check-host nodes] {e}")
+    if not names:
+        names = [f"ir{i}.node.check-host.net" for i in (1, 3, 5)]
+    return names[:3]
+
+
+def tcp_from_iran(host, port, nodes):
+    """True: open from at least one Iranian node.
+    False: explicitly failed from every answering Iranian node.
+    None: unknown (no answer, API error, IPv6)."""
+    if ":" in host:
+        return None
+    try:
+        q = "&".join(["host=" + quote(f"{host}:{port}", safe="")]
+                     + ["node=" + n for n in nodes])
+        start = ch_get("/check-tcp?" + q)
+        rid = start.get("request_id")
+        if not rid:
+            return None
+        time.sleep(3)
+        res = {}
+        for _ in range(6):
+            res = ch_get("/check-result/" + rid)
+            if res and all(v is not None for v in res.values()):
+                break
+            time.sleep(2)
+        ok = bad = 0
+        for v in res.values():
+            first = v[0] if isinstance(v, list) and v else None
+            if isinstance(first, dict):
+                if "error" in first:
+                    bad += 1
+                elif "time" in first:
+                    ok += 1
+        if ok:
+            return True
+        if bad:
+            return False
+        return None
+    except Exception:
+        return None
+
+
+def iran_filter(items):
+    """items: list of (link, cc). Returns (kept, removed_links)."""
+    if os.getenv("IRAN_CHECK", "1") != "1" or not items:
+        return items, set()
+    nodes = iran_nodes()
+    print(f"iran check nodes: {nodes}")
+
+    def one(it):
+        r = parse(it[0])
+        if not r:
+            return None
+        time.sleep(random.uniform(0, 1.0))
+        return tcp_from_iran(r[2], r[3], nodes)
+
+    with ThreadPoolExecutor(4) as ex:
+        verdicts = list(ex.map(one, items))
+    usable = sum(1 for v in verdicts if v is not None)
+    n_open = sum(1 for v in verdicts if v is True)
+    n_bad = sum(1 for v in verdicts if v is False)
+    print(f"iran check: usable={usable}/{len(items)} open={n_open} blocked={n_bad}")
+    if usable < max(5, int(len(items) * 0.3)):
+        print("iran check unreliable; filter skipped")
+        return items, set()
+    kept = [it for it, v in zip(items, verdicts) if v is not False]
+    removed = {it[0] for it, v in zip(items, verdicts) if v is False}
+    return kept, removed
+
+
 def rename(link, name):
     if link.startswith("vmess://"):
         d = json.loads(b64d(link[8:]))
@@ -446,21 +546,26 @@ def main():
     print(f"passed full test: {len(results)}")
 
     results.sort(key=lambda r: (-r[1], r[2]))
-    per_host, final = {}, []
+    per_host, pool_final = {}, []
     for link, score, lat, host, cc in results:
         if per_host.get(host, 0) >= MAX_PER_HOST:
             continue
         per_host[host] = per_host.get(host, 0) + 1
-        final.append((link, cc or "ZZ"))
-        if len(final) >= TOP_N:
+        pool_final.append((link, cc or "ZZ"))
+        if len(pool_final) >= CHECK_POOL:
             break
+
+    # drop configs that are explicitly closed from Iranian nodes
+    kept, removed = iran_filter(pool_final)
+    final = kept[:TOP_N]
 
     os.makedirs(OUT_DIR, exist_ok=True)
 
     # Iran-hosted configs that did not pass the test: separate, untested list
     have = {l for l, _ in final}
     random.shuffle(ir_hosted)
-    extra = [c[0] for c in ir_hosted if c[0] not in have][:IRAN_EXTRA]
+    extra = [c[0] for c in ir_hosted
+             if c[0] not in have and c[0] not in removed][:IRAN_EXTRA]
     if extra:
         ir_lines = [rename(l, f"{NAME_PREFIX}_IR {flag('IR')}{i + 1}")
                     for i, l in enumerate(extra)]
@@ -478,12 +583,13 @@ def main():
         lines.append(rename(link, f"{NAME_PREFIX} {flag(cc)}{counters[cc]}"))
 
     write_sub(f"{OUT_DIR}/sub.txt", lines)
-    ir_tested = counters.get("IR", 0)
     with open(f"{OUT_DIR}/stats.json", "w") as f:
         json.dump({"updated_utc": time.strftime("%Y-%m-%d %H:%M"),
-                   "count": len(final), "iran_tested": ir_tested,
+                   "count": len(final),
+                   "iran_tested": counters.get("IR", 0),
+                   "iran_check_removed": len(removed),
                    "iran_untested_list": len(extra)}, f)
-    print(f"published {len(final)} configs (iran tested: {ir_tested})")
+    print(f"published {len(final)} configs (removed by iran check: {len(removed)})")
 
 
 if __name__ == "__main__":
